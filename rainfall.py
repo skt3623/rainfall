@@ -63,7 +63,7 @@ async def load_cogs():
         sys.exit(1)  # exit if cogs can't be loaded
 
     for filename in os.listdir(COGS_DIR):
-        if filename.endswith(".py"):
+        if filename.endswith(".py") and not filename.startswith("_"):
             extension = f"cogs.{filename[:-3]}"
             try:
                 await bot.load_extension(extension)
@@ -187,7 +187,7 @@ async def load_all_cogs(interaction: discord.Interaction):
 
     loaded, failed = [], []
     for filename in os.listdir(COGS_DIR):
-        if filename.endswith(".py"):
+        if filename.endswith(".py") and not filename.startswith("_"):
             ext = f"cogs.{filename[:-3]}"
             if ext in bot.extensions:
                 continue
@@ -221,7 +221,7 @@ async def reload_all_cogs(interaction: discord.Interaction):
 
     reloaded, failed = [], []
     for filename in os.listdir(COGS_DIR):
-        if filename.endswith(".py"):
+        if filename.endswith(".py") and not filename.startswith("_"):
             ext = f"cogs.{filename[:-3]}"
             try:
                 if ext in bot.extensions:
