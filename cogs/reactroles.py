@@ -1,155 +1,207 @@
-import discord
-from discord.ext import commands
-from discord import app_commands
-import os
 import json
-import asyncio
+import logging
+import os
+import re
+from typing import Optional
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+log = logging.getLogger(__name__)
 
 CONFIG_BASE = "guild_configs"
+CUSTOM_EMOJI_RE = re.compile(r"^<a?:[a-zA-Z0-9_]+:(\d+)>$")
 
-def get_config_path(guild_id: int):
-    return os.path.join(CONFIG_BASE, str(guild_id), "config.json")
 
-def load_config(guild_id: int):
-    path = get_config_path(guild_id)
-    if not os.path.exists(path):
-        return {}
-    with open(path, "r") as f:
-        return json.load(f)
+def extract_custom_emoji_id(emoji_str: str) -> Optional[int]:
+    match = CUSTOM_EMOJI_RE.match(emoji_str.strip())
+    return int(match.group(1)) if match else None
 
-def save_config(guild_id: int, config: dict):
-    path = get_config_path(guild_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(config, f, indent=4)
-
-async def is_rainfall_staff(user: discord.Member, config: dict, bot: commands.Bot) -> bool:
-    config_manager = bot.get_cog("ConfigManager")
-    if config_manager and isinstance(user, discord.Member):
-        return await config_manager.is_staff(user, user.guild)
-    return (
-        await bot.is_owner(user)
-        or user.id in config.get("rainfall_staff", [])
-        or user.id in config.get("rainfall_admins", [])
-    )
 
 def emoji_matches(payload_emoji: discord.PartialEmoji, stored: str) -> bool:
-    """
-    Compare a reaction payload emoji against a stored emoji string.
-    Handles Unicode emojis (e.g. ✅) and custom emojis (e.g. <:name:id> or <a:name:id>).
-    """
-    # Direct string match (works for Unicode)
-    if str(payload_emoji) == stored:
-        return True
-    # Custom emoji: stored may be <:name:id> or <a:name:id>
+    stored = stored.strip()
     if payload_emoji.id is not None:
-        if stored == f"<:{payload_emoji.name}:{payload_emoji.id}>":
-            return True
-        if stored == f"<a:{payload_emoji.name}:{payload_emoji.id}>":
-            return True
-    return False
+        stored_id = extract_custom_emoji_id(stored)
+        return stored_id is not None and payload_emoji.id == stored_id
+    return str(payload_emoji) == stored
+
+
+def staff_only():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            raise app_commands.NoPrivateMessage()
+
+        cog: Optional["ReactRoles"] = interaction.client.get_cog("ReactRoles")  # type: ignore
+        config = cog.get_config(interaction.guild.id) if cog else {}
+
+        config_manager = interaction.client.get_cog("ConfigManager")
+        if config_manager:
+            if await config_manager.is_staff(interaction.user, interaction.guild):
+                return True
+
+        is_authorized = (
+            await interaction.client.is_owner(interaction.user)
+            or interaction.user.id in config.get("rainfall_staff", [])
+            or interaction.user.id in config.get("rainfall_admins", [])
+        )
+        if not is_authorized:
+            raise app_commands.CheckFailure("You are not authorized to use this command.")
+        return True
+
+    return app_commands.check(predicate)
+
 
 class ReactRoles(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._config_cache: dict[int, dict] = {}
+
+    def _get_config_path(self, guild_id: int) -> str:
+        return os.path.join(CONFIG_BASE, str(guild_id), "config.json")
+
+    def get_config(self, guild_id: int) -> dict:
+        if guild_id not in self._config_cache:
+            path = self._get_config_path(guild_id)
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    self._config_cache[guild_id] = json.load(f)
+            else:
+                self._config_cache[guild_id] = {}
+        return self._config_cache[guild_id]
+
+    def save_config(self, guild_id: int, config: dict) -> None:
+        self._config_cache[guild_id] = config
+        path = self._get_config_path(guild_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=4)
+
+    async def cog_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        msg = "An unexpected error occurred."
+        if isinstance(error, app_commands.NoPrivateMessage):
+            msg = "This command must be used in a server."
+        elif isinstance(error, app_commands.CheckFailure):
+            msg = str(error) or "You are not authorized to use this command."
+
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
 
     @app_commands.command(name="set_react_message", description="Set the message ID for reaction roles.")
+    @staff_only()
     async def set_react_message(self, interaction: discord.Interaction, message_id: str):
-        guild = interaction.guild
-        if not guild:
-            return await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+        clean_id = message_id.strip()
+        if not clean_id.isdigit():
+            return await interaction.response.send_message(
+                "Invalid message ID. Provide a numeric Discord message ID.", ephemeral=True
+            )
 
-        config = load_config(guild.id)
-        if not await is_rainfall_staff(interaction.user, config, self.bot):
-            return await interaction.response.send_message("You are not authorized to use this command.", ephemeral=True)
+        config = self.get_config(interaction.guild.id)
+        config["reaction_message_id"] = clean_id
+        config["reaction_channel_id"] = interaction.channel_id
+        self.save_config(interaction.guild.id, config)
 
-        config["reaction_message_id"] = message_id
-        save_config(guild.id, config)
-        await interaction.response.send_message(f"Reaction role message ID set to `{message_id}`.", ephemeral=True)
+        await interaction.response.send_message(
+            f"Reaction role message ID set to `{clean_id}` in {interaction.channel.mention}.",
+            ephemeral=True,
+        )
 
     @app_commands.command(name="set_react_role", description="Bind emojis to add or remove a role.")
+    @staff_only()
     async def set_react_role(
         self,
         interaction: discord.Interaction,
         add_emoji: str,
         add_role: discord.Role,
         remove_emoji: str,
-        remove_role: discord.Role
+        remove_role: discord.Role,
     ):
-        guild = interaction.guild
-        if not guild:
-            return await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+        bot_member = interaction.guild.me
+        for role in (add_role, remove_role):
+            if role.is_default() or role.managed or role >= bot_member.top_role:
+                return await interaction.response.send_message(
+                    f"I cannot manage {role.mention}. Ensure it is below my highest role and not a bot/integration role.",
+                    ephemeral=True,
+                )
 
-        config = load_config(guild.id)
-        if not await is_rainfall_staff(interaction.user, config, self.bot):
-            return await interaction.response.send_message("You are not authorized to use this command.", ephemeral=True)
+        add_emoji = add_emoji.strip()
+        remove_emoji = remove_emoji.strip()
 
-        config.setdefault("reaction_roles", {})
-        config["reaction_roles"]["add"] = {"emoji": add_emoji, "role_id": add_role.id}
-        config["reaction_roles"]["remove"] = {"emoji": remove_emoji, "role_id": remove_role.id}
-        save_config(guild.id, config)
+        config = self.get_config(interaction.guild.id)
+        config["reaction_roles"] = {
+            "add": {"emoji": add_emoji, "role_id": add_role.id},
+            "remove": {"emoji": remove_emoji, "role_id": remove_role.id},
+        }
+        self.save_config(interaction.guild.id, config)
 
         await interaction.response.send_message(
             f"Set up reaction roles:\n"
-            f"➕ `{add_emoji}` → adds {add_role.mention}\n"
-            f"➖ `{remove_emoji}` → removes {remove_role.mention}",
-            ephemeral=True
+            f"➕ {add_emoji} → adds {add_role.mention}\n"
+            f"➖ {remove_emoji} → removes {remove_role.mention}",
+            ephemeral=True,
         )
 
-    @app_commands.command(name="init_react_message", description="Add the configured reactions to the reaction role message.")
+    @app_commands.command(
+        name="init_react_message", description="Add the configured reactions to the reaction role message."
+    )
+    @staff_only()
     async def init_react_message(self, interaction: discord.Interaction):
-        guild = interaction.guild
-        if not guild:
-            return await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
-
-        config = load_config(guild.id)
-        if not await is_rainfall_staff(interaction.user, config, self.bot):
-            return await interaction.response.send_message("You are not authorized to use this command.", ephemeral=True)
-
+        config = self.get_config(interaction.guild.id)
         message_id = config.get("reaction_message_id")
         rr_config = config.get("reaction_roles", {})
-        if not message_id or not rr_config:
-            return await interaction.response.send_message("Reaction message or roles not configured yet.", ephemeral=True)
 
-        channel = interaction.channel
+        if not message_id or not rr_config:
+            return await interaction.response.send_message(
+                "Reaction message or roles not configured yet.", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+
+        channel_id = config.get("reaction_channel_id", interaction.channel_id)
+        channel = interaction.guild.get_channel(channel_id) or interaction.channel
+
         try:
             message = await channel.fetch_message(int(message_id))
             if add_conf := rr_config.get("add"):
                 await message.add_reaction(add_conf["emoji"])
             if remove_conf := rr_config.get("remove"):
                 await message.add_reaction(remove_conf["emoji"])
-            await interaction.response.send_message("✅ Reactions added to message.", ephemeral=True)
+            await interaction.followup.send("✅ Reactions added to message.", ephemeral=True)
         except discord.NotFound:
-            await interaction.response.send_message("Message not found in this channel.", ephemeral=True)
+            await interaction.followup.send("Message not found.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send("Missing permissions to read history or add reactions.", ephemeral=True)
+        except discord.HTTPException as e:
+            await interaction.followup.send(f"Failed to add reaction (check that the emojis are valid): {e}", ephemeral=True)
 
     @app_commands.command(name="proxy", description="Make the bot send a message on your behalf.")
+    @staff_only()
     async def proxy(self, interaction: discord.Interaction, message: str):
-        guild = interaction.guild
-        if not guild:
-            return await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
-
-        config = load_config(guild.id)
-        if not await is_rainfall_staff(interaction.user, config, self.bot):
-            return await interaction.response.send_message("You are not authorized to use this command.", ephemeral=True)
-
-        await interaction.channel.send(message)
+        await interaction.channel.send(
+            message,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False),
+        )
         await interaction.response.send_message("✅ Message sent.", ephemeral=True)
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
         if payload.guild_id is None:
-            return  # ignore DMs
+            return
 
-        config = load_config(payload.guild_id)
-        message_id = str(config.get("reaction_message_id"))
-        if not message_id or str(payload.message_id) != message_id:
+        config = self.get_config(payload.guild_id)
+        target_message_id = config.get("reaction_message_id")
+        if not target_message_id or str(payload.message_id) != str(target_message_id):
             return
 
         guild = self.bot.get_guild(payload.guild_id)
         if not guild:
             return
 
-        member = guild.get_member(payload.user_id)
+        member = payload.member or guild.get_member(payload.user_id)
         if not member or member.bot:
             return
 
@@ -157,37 +209,31 @@ class ReactRoles(commands.Cog):
         add_conf = rr_config.get("add")
         remove_conf = rr_config.get("remove")
 
-        # Debug: print what emoji was received vs what's stored
-        print(f"[ReactRoles] Reaction received: str={str(payload.emoji)!r}, id={payload.emoji.id}, name={payload.emoji.name!r}")
-        if add_conf:
-            print(f"[ReactRoles] Stored add emoji: {add_conf['emoji']!r}")
-        if remove_conf:
-            print(f"[ReactRoles] Stored remove emoji: {remove_conf['emoji']!r}")
-
+        matched = False
         try:
             if add_conf and emoji_matches(payload.emoji, add_conf["emoji"]):
+                matched = True
                 role = guild.get_role(add_conf["role_id"])
                 if role:
                     await member.add_roles(role, reason="Reaction role add")
-                    print(f"[ReactRoles] Added role {role.name} to {member}")
+                    log.info("Added role %s to %s (%s)", role.name, member, guild.id)
             elif remove_conf and emoji_matches(payload.emoji, remove_conf["emoji"]):
+                matched = True
                 role = guild.get_role(remove_conf["role_id"])
                 if role:
                     await member.remove_roles(role, reason="Reaction role remove")
-                    print(f"[ReactRoles] Removed role {role.name} from {member}")
+                    log.info("Removed role %s from %s (%s)", role.name, member, guild.id)
         except discord.Forbidden:
-            print(f"[ReactRoles] Forbidden: missing permissions to assign roles.")
+            log.warning("Missing permissions to assign/remove roles in guild %s", guild.id)
 
-        # Remove the reaction afterward
-        channel = guild.get_channel(payload.channel_id)
-        if channel:
-            try:
-                message = await channel.fetch_message(payload.message_id)
-                await message.remove_reaction(payload.emoji, member)
-            except discord.NotFound:
-                pass
-            except discord.Forbidden:
-                pass
+        if matched:
+            channel = guild.get_channel(payload.channel_id)
+            if isinstance(channel, discord.abc.Messageable):
+                try:
+                    partial_msg = channel.get_partial_message(payload.message_id)
+                    await partial_msg.remove_reaction(payload.emoji, member)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
 
 
 async def setup(bot: commands.Bot):
