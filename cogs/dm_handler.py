@@ -211,7 +211,7 @@ class DMHandler(commands.Cog):
         if not content and not files:
             return False
 
-        mentions = discord.AllowedMentions.default() if allow_mentions else discord.AllowedMentions.none()
+        mentions = discord.AllowedMentions() if allow_mentions else discord.AllowedMentions.none()
         await destination.send(content=content, files=files, allowed_mentions=mentions)
         return True
 
@@ -523,7 +523,7 @@ class IdentityChoiceView(discord.ui.View):
 
         await thread.send(
             f"📩 New **{mode.title()}** Ticket opened. "
-            f"*(Messages starting with `{STAFF_NOTE_PREFIX}` stay internal and are not sent to the user.)*"
+            f"*(Messages starting with `{STAFF_NOTE_PREFIX}` are not sent to the user.)*"
         )
 
         identity_prefix = (
