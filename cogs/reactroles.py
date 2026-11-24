@@ -5,7 +5,7 @@ import os
 import json
 import asyncio
 
-CONFIG_BASE = os.path.expanduser("~/Rainfall/guild_configs")
+CONFIG_BASE = "guild_configs"
 
 def get_config_path(guild_id: int):
     return os.path.join(CONFIG_BASE, str(guild_id), "config.json")
@@ -24,7 +24,14 @@ def save_config(guild_id: int, config: dict):
         json.dump(config, f, indent=4)
 
 async def is_rainfall_staff(user: discord.Member, config: dict, bot: commands.Bot) -> bool:
-    return await bot.is_owner(user) or str(user.id) in config.get("rainfall_staff", [])
+    config_manager = bot.get_cog("ConfigManager")
+    if config_manager and isinstance(user, discord.Member):
+        return await config_manager.is_staff(user, user.guild)
+    return (
+        await bot.is_owner(user)
+        or user.id in config.get("rainfall_staff", [])
+        or user.id in config.get("rainfall_admins", [])
+    )
 
 def emoji_matches(payload_emoji: discord.PartialEmoji, stored: str) -> bool:
     """

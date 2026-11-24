@@ -3,7 +3,9 @@ services:
     build: .
     container_name: rainfall-bot
     restart: unless-stopped
+    stop_signal: SIGINT
     env_file:
       - .env
     volumes:
-      - ./data:/app/data
+      - ./guild_configs:/app/guild_configs
+      - ./user_configs:/app/user_configs
