@@ -1,6 +1,6 @@
 services:
   rainfall:
-    build: .
+    image: ghcr.io/skt3623/rainfall:latest
     container_name: rainfall-bot
     restart: unless-stopped
     stop_signal: SIGINT
