@@ -8,7 +8,8 @@ WORKDIR /app
 RUN useradd --create-home --shell /bin/bash botuser
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
 
 COPY rainfall.py .
 COPY cogs/ ./cogs/
