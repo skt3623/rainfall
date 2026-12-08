@@ -4,6 +4,8 @@ services:
     container_name: rainfall-bot
     restart: unless-stopped
     stop_signal: SIGINT
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     env_file:
       - .env
     volumes:
